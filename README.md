@@ -72,6 +72,10 @@ A diferencia de arquitecturas tradicionales donde se administran servidores EC2 
 
 ## Arquitectura del Proyecto
 
+El siguiente diagrama ilustra la arquitectura completa en AWS (VPC Multi-AZ, Route 53, ACM, ALB, ECS Fargate en subredes privadas, ECR y CloudWatch) integrada con el pipeline CI/CD de GitHub Actions mediante OIDC:
+
+![Arquitectura AWS y Pipeline CI/CD con ECS Fargate](./Arquitectura%20AWS%20y%20Pipeline%20CI_CD%20con%20ECS%20Fargate.png)
+
 ```mermaid
 flowchart TD
     Dev(["Desarrollador"]) -->|"git push (main)"| GH["Repositorio GitHub<br>(App Nginx + Dockerfile)"]
@@ -240,11 +244,19 @@ La opción de *Service Discovery* se deja deshabilitada en arquitecturas de un �
 
 ### 4.5 Integración con Application Load Balancer y Target Group
 
-Se vinculó el Servicio ECS al **Application Load Balancer** existente mediante el listener HTTPS (`443`) y un **Target Group de tipo IP** (`ecs-tg`). En Fargate cada tarea recibe su propia ENI e IP privada, por lo que el ALB enruta directamente hacia las IPs de las tareas.
+Se vinculó el Servicio ECS al **Application Load Balancer** existente mediante el listener HTTPS (`443`) y un **Target Group de tipo IP** (`ecs-tg`).
 
 ![Integración del Servicio ECS con el Application Load Balancer](imagenes/load_balancing_svc.png)
 
+#### Listeners y Reglas del Application Load Balancer
+En el ALB se configuran dos listeners para garantizar cifrado obligatorio y enrutamiento limpio:
+* **Listener HTTP (Puerto 80):** Redirige automáticamente todo el tráfico entrante hacia **HTTPS (443)** mediante una redirección permanente `HTTP 301`.
+* **Listener HTTPS (Puerto 443):** Evalúa la regla basada en host (*Host Header*) para nuestro dominio en Route 53 y, con **prioridad 100**, reenvía el tráfico hacia el Target Group `ecs-tg` (dejando espacio en prioridades inferiores para futuras rutas o microservicios).
+
 ![Reglas de listener 80 y 443 en el Application Load Balancer](imagenes/alb-rules.png)
+
+#### Target Group de Tipo IP (`ecs-tg`)
+A diferencia de EC2 tradicional (donde el Target Group apunta a IDs de instancias), en **AWS Fargate** cada tarea recibe su propia interfaz de red elástica (ENI) e IP privada. Por ello, `ecs-tg` se configura con **Target Type: IP** escuchando en el puerto `80` (HTTP interno detrás del ALB) y ejecutando *Health Checks* periódicos para asegurar que solo las tareas saludables reciban tráfico.
 
 ![Target Group de tipo IP registrando las tareas de Fargate](imagenes/ecs-tg.png)
 
@@ -374,13 +386,92 @@ Siguiendo el estándar de seguridad de GitHub (vigente desde julio de 2026) para
 
 ## Fase 6: Pipeline CI/CD Automatizado con GitHub Actions
 
-### 6.1 Construcción Incremental del Workflow (`hello-ronald.yml`)
+El pipeline `.github/workflows/hello-ronald.yml` automatiza todo el ciclo de entrega ante cada `push` en `main`. A continuación se detalla cada bloque del workflow paso a paso:
 
-El pipeline `.github/workflows/hello-ronald.yml` automatiza todo el ciclo de entrega ante cada `push` en `main`:
-1. **Checkout y Docker Buildx:** Clona el repositorio y habilita BuildKit para compilaciones más rápidas con caché en GitHub Actions (`type=gha`).
-2. **Autenticación OIDC:** Obtiene credenciales temporales asumiendo `github-actions-role` (requiere `permissions: { id-token: write, contents: read }`).
-3. **Login y Push a ECR:** Inicia sesión en el registro privado de ECR y sube la nueva imagen etiquetada con el número de ejecución (`v${{ github.run_number }}`).
-4. **Render y Deploy en ECS:** Actualiza el campo `image` dentro de `task-definition.json` y despliega la nueva revisión en el servicio `svc-hello-word-ecs` esperando estabilidad (`wait-for-service-stability: true`).
+### 6.1 Disparador, Permisos OIDC y Preparación del Runner
+
+Se define el disparador en la rama `main` y se declaran los permisos mínimos del `GITHUB_TOKEN`: `id-token: write` (indispensable para solicitar el token JWT OIDC a GitHub) y `contents: read` (para clonar el repositorio). Luego se clona el código y se habilita **Docker Buildx** (BuildKit) para compilaciones más rápidas con caché.
+
+```yaml
+name: Deploy to Ronald with ECR + ECS + Fargate + GitHub Actions
+run-name: Deploy for ${{ github.ref_name }}
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+```
+
+### 6.2 Autenticación Federada en AWS y Login en Amazon ECR
+
+El runner intercambia su token JWT OIDC por credenciales temporales de AWS asumiendo `github-actions-role` (sin claves estáticas) e inicia sesión en el registro privado de **Amazon ECR**.
+
+```yaml
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: arn:aws:iam::061206535407:role/github-actions-role
+          aws-region: us-east-1
+
+      - name: Login to ECR
+        uses: docker/login-action@v4
+        with:
+          registry: 061206535407.dkr.ecr.us-east-1.amazonaws.com
+```
+
+### 6.3 Build y Push de la Imagen Docker a ECR
+
+Se construye la imagen a partir del `Dockerfile` y se publica en ECR etiquetada con el número de ejecución (`v${{ github.run_number }}`), aprovechando la caché nativa de GitHub Actions (`type=gha`) para acelerar futuros despliegues.
+
+```yaml
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          tags: 061206535407.dkr.ecr.us-east-1.amazonaws.com/ecr-hello-word:v${{ github.run_number }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+```
+
+### 6.4 Renderizado Dinámico de `task-definition.json` y Despliegue en ECS
+
+El archivo `task-definition.json` reside en el repositorio de la aplicación. La acción `amazon-ecs-render-task-definition@v1` inyecta dinámicamente la nueva etiqueta de imagen ECR en el contenedor `app` sin modificar infraestructura en Terraform. Finalmente, `amazon-ecs-deploy-task-definition@v2` registra la nueva revisión y actualiza el servicio `svc-hello-word-ecs` esperando estabilidad (`wait-for-service-stability: true`).
+
+```yaml
+      - name: Render Amazon ECS task definition
+        id: render-web-container
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: app
+          image: 061206535407.dkr.ecr.us-east-1.amazonaws.com/ecr-hello-word:v${{ github.run_number }}
+
+      - name: Deploy to Amazon ECS service
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.render-web-container.outputs.task-definition }}
+          service: svc-hello-word-ecs
+          cluster: cluster-svc-ecs
+          wait-for-service-stability: true
+```
+
+![Renderizado de Task Definition en el pipeline](imagenes/render_taskDefinition.png)
+
+### 6.5 Workflow Completo (`.github/workflows/hello-ronald.yml`)
 
 ```yaml
 name: Deploy to Ronald with ECR + ECS + Fargate + GitHub Actions
@@ -441,13 +532,7 @@ jobs:
           wait-for-service-stability: true
 ```
 
-### 6.2 Renderizado Dinámico de `task-definition.json`
-
-El archivo `task-definition.json` reside en el repositorio de la aplicación y es utilizado por `amazon-ecs-render-task-definition@v1` para inyectar dinámicamente la nueva etiqueta de imagen ECR en cada despliegue, sin necesidad de modificar infraestructura en Terraform cada vez que cambia el código de la app.
-
-![Renderizado de Task Definition en el pipeline](imagenes/render_taskDefinition.png)
-
-### 6.3 Ejecución Exitosa del Pipeline y Despliegue Rolling Update
+### 6.6 Ejecución Exitosa del Pipeline y Despliegue Rolling Update
 
 Al realizar un `push` en `main`, GitHub Actions ejecuta el pipeline completo, sube la nueva imagen a ECR y lanza un despliegue **Rolling Update** en ECS Fargate: primero levanta las nuevas tareas saludables y, una vez verificadas por el ALB, drena y termina las tareas de la versión anterior sin tiempo de inactividad (*Zero Downtime*).
 
